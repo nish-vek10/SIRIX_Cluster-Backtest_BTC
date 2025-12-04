@@ -1,0 +1,12 @@
+# --- requirements.txt ---
+
+
+pandas
+numpy
+matplotlib
+seaborn
+pytz
+python-dateutil
+scipy
+tqdm
+openpyxl

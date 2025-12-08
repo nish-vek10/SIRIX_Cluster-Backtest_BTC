@@ -1,3 +1,5 @@
+#!/usr/bin/env python
+
 """
 run_grid_scenarios_stops.py (BTC version v1)
 --------------------------------------------
@@ -15,17 +17,22 @@ Core ideas:
     * crowd SELL -> we BUY
 
 - Stops can be:
-    * "fixed"             : fixed SL at entry +/- sl_distance
-    * "atr_static"        : ATR-based stop, fixed after entry
-    * "atr_trailing"      : ATR-based stop, trailing (close +/- ATR*trail_mult)
-    * "chandelier"        : Chandelier-style trailing stop (high/low +/- ATR*trail_mult)
-    * "atr_trailing_only" : SAME ATR-trailing logic as "atr_trailing",
-                            BUT forces no TP and no time exit
-                            (pure trailing-stop exit, regardless of EXIT_CONFIGS)
+    * "fixed"                    : fixed SL at entry +/- sl_distance
+    * "atr_static"               : ATR-based stop, fixed after entry
+    * "atr_trailing"             : ATR-based stop, trailing (close +/- ATR*trail_mult)
+    * "chandelier"               : Chandelier-style trailing stop (high/low +/- ATR*trail_mult)
+    * "atr_trailing_only"        : SAME ATR-trailing logic as "atr_trailing",
+                                   BUT forces no TP and no time exit
+                                   (pure trailing-stop exit, regardless of EXIT_CONFIGS)
+    * "chandelier_trailing_only" : SAME Chandelier trailing logic as "chandelier",
+                                   BUT forces no TP and no time exit
+                                   (pure trailing-stop exit, regardless of EXIT_CONFIGS)
 
 Risk:
 - Measured in R (price_move / sl_distance)
 - Cash risk per trade comes from config (static or % equity).
+  The classical max_drawdown_pct we add here is derived from the equity curve,
+  so it works for both 2% dynamic risk and any static-risk configuration.
 
 This BTC version:
 - Uses BTCUSD data via config/load_data.
@@ -39,6 +46,7 @@ import time
 
 import matplotlib.pyplot as plt
 import pandas as pd
+import numpy as np
 
 from config import (
     ensure_directories,
@@ -59,17 +67,17 @@ from backtest import backtest_time_exit, BacktestConfig
 # Cluster window (seconds)
 MIN_T_SECONDS = 40
 MAX_T_SECONDS = 140
-STEP_T_SECONDS = 10          # 20, 40, 60
+STEP_T_SECONDS = 20          # 40, 60, 80, 100, 120, 140
 
 # Unique traders in cluster
 MIN_K_UNIQUE = 2
 MAX_K_UNIQUE = 3
-STEP_K_UNIQUE = 1           # just K=3 for v1
+STEP_K_UNIQUE = 1
 
 # Time-based hold (minutes)
 MIN_HOLD_MINUTES = 10
-MAX_HOLD_MINUTES = 30
-STEP_HOLD_MINUTES = 10      # 10, 20, 30
+MAX_HOLD_MINUTES = 40
+STEP_HOLD_MINUTES = 10      # 10, 20, 30, 40
 
 # SL distance in BTCUSD dollars (integer steps)
 # BTC is much more volatile than XAU; start with 50–200.
@@ -109,34 +117,41 @@ ENTRY_MODES = ["prop"]  # can add "oanda_open", "oanda_close" later if needed
 # USER CONFIG — STOP MODES (ALL)
 # =========================
 
-# STOP_MODES options:
+# STOP_MODES options (this grid run uses a subset):
 # - "fixed"
 # - "atr_static"
 # - "atr_trailing"
 # - "chandelier"
-# - "atr_trailing_only"  # ATR trailing but *forces* no TP and no time exit
-STOP_MODES = ["atr_static", "atr_trailing", "chandelier", "atr_trailing_only"]
+# - "atr_trailing_only"        # ATR trailing but *forces* no TP and no time exit
+# - "chandelier_trailing_only" # Chandelier trailing but *forces* no TP and no time exit
+STOP_MODES = [
+    "atr_static",
+    "atr_trailing",
+    "chandelier",
+    # "atr_trailing_only",
+    # "chandelier_trailing_only",
+]
 
 # ATR-related ranges (BTC-optimised v1)
 # Periods: shorter (7) and classic (14) on M1 BTC.
-MIN_ATR_PERIOD = 7
-MAX_ATR_PERIOD = 14
-ATR_PERIOD_STEP = 7          # 7, 14
+MIN_ATR_PERIOD = 5
+MAX_ATR_PERIOD = 16
+ATR_PERIOD_STEP = 2          # 7, 14
 
 # init_mult: how far the initial ATR stop is from entry
 MIN_ATR_INIT_MULT = 2
-MAX_ATR_INIT_MULT = 3
-ATR_INIT_MULT_STEP = 1       # 2, 3
+MAX_ATR_INIT_MULT = 4
+ATR_INIT_MULT_STEP = 1       # 2, 3, 4
 
 # trail_mult: how tight the trailing is
 MIN_ATR_TRAIL_MULT = 2
-MAX_ATR_TRAIL_MULT = 3
-ATR_TRAIL_MULT_STEP = 1      # 2, 3
+MAX_ATR_TRAIL_MULT = 4
+ATR_TRAIL_MULT_STEP = 1      # 2, 3, 4
 
-# Chandelier lookback (bars on M1): 20–40 minutes
-MIN_CHAN_LOOKBACK = 20
-MAX_CHAN_LOOKBACK = 40
-CHAN_LOOKBACK_STEP = 10      # 20, 40
+# Chandelier lookback (bars on M1): 10–70 minutes
+MIN_CHAN_LOOKBACK = 10
+MAX_CHAN_LOOKBACK = 80
+CHAN_LOOKBACK_STEP = 10      # 10, 20, 30, 40, 50, 60, 70
 
 GRID_ATR_PERIOD = list(range(MIN_ATR_PERIOD, MAX_ATR_PERIOD + 1, ATR_PERIOD_STEP))
 GRID_ATR_INIT_MULT = [float(x) for x in range(MIN_ATR_INIT_MULT, MAX_ATR_INIT_MULT + 1, ATR_INIT_MULT_STEP)]
@@ -148,7 +163,7 @@ GRID_CHAN_LOOKBACK = list(range(MIN_CHAN_LOOKBACK, MAX_CHAN_LOOKBACK + 1, CHAN_L
 # USER CONFIG — GLOBAL TOGGLES
 # =========================
 
-RUN_TAG = "btc_v1"
+RUN_TAG = "btc_v10"
 
 # Direction: strategy is inverse (fade the crowd) by design
 DIRECTION_MODE = "inverse"
@@ -157,9 +172,9 @@ DIRECTION_MODE = "inverse"
 # (use_tp_exit, use_time_exit)
 EXIT_CONFIGS = [
     (False, False),  # pure stop / trailing, no TP, no time exit
-    (True,  False),  # TP + stop / trailing (the "open TP + trailing SL" combo)
-    (False, True),
-    (True, True)
+    # (True,  False),  # TP + stop / trailing (the "open TP + trailing SL" combo)
+    # (False, True),
+    # (True, True),
 ]
 
 # Spread modelling (in BTCUSD dollars) — BTC version: keep spread OFF
@@ -176,6 +191,73 @@ GENERATE_DISTRIBUTIONS = False
 
 
 # =========================
+# HELPER — MAX DRAWDOWN % + RISK-SCALED RETURNS
+# =========================
+
+def compute_max_drawdown_pct(equity: pd.Series) -> float:
+    """
+    Classical portfolio-style Maximum Drawdown (MDD %) from an equity curve.
+
+    MDD% = min_t (Equity_t - Peak_t) / Peak_t * 100
+
+    Returns a negative percentage (e.g. -25.3 for -25.3%).
+    Works regardless of dynamic vs static risk because it only uses equity.
+    """
+    if equity is None or equity.empty:
+        return np.nan
+
+    eq = equity.astype(float).reset_index(drop=True)
+    rolling_max = eq.cummax()
+    valid = rolling_max > 0
+    if not valid.any():
+        return np.nan
+
+    dd_pct = pd.Series(np.nan, index=eq.index, dtype=float)
+    dd_pct[valid] = (eq[valid] - rolling_max[valid]) / rolling_max[valid]
+
+    if dd_pct.notna().any():
+        return float(dd_pct.min() * 100.0)
+    return np.nan
+
+
+# Risk scaling levels: 0.5% and 1.0% per trade
+RISK_FRACTIONS_FOR_SCALING = [0.005, 0.01]  # 0.5%, 1.0%
+
+
+def simulate_percent_returns_for_risk_levels(
+    r_series: pd.Series,
+    risk_fracs,
+    starting_equity: float = 10000.0,
+) -> dict:
+    """
+    Given a per-trade R series (pnl_R) and a list of risk fractions
+    (e.g. 0.005 = 0.5% per trade), replay the equity curve for each
+    risk level and return percent returns for each.
+
+    This is independent of how the original backtest sized trades:
+    we only use the sequence of R's.
+    """
+    out = {}
+    if r_series is None or r_series.empty:
+        return out
+
+    r_vals = r_series.dropna().astype(float).values
+
+    for f in risk_fracs:
+        eq = starting_equity
+        for r in r_vals:
+            eq *= (1.0 + f * r)
+        pct = (eq / starting_equity - 1.0) * 100.0
+
+        # e.g. 0.5 -> "0_5", 1.0 -> "1_0"
+        label = f"{f * 100:.1f}".replace(".", "_")
+        key = f"percent_return_risk_{label}pc"
+        out[key] = pct
+
+    return out
+
+
+# =========================
 # USER CONFIG — HEATMAPS
 # =========================
 
@@ -183,6 +265,7 @@ HEATMAP_METRICS = [
     "avg_R",
     "win_rate",
     "max_drawdown_R",
+    "max_drawdown_pct",
     "final_equity",
     "profit_factor",
     "tp_rate",
@@ -190,7 +273,11 @@ HEATMAP_METRICS = [
     "percent_return",
     "longest_win_streak",
     "longest_loss_streak",
-    "dd_per_return",  # drawdown per % return
+    "dd_per_return",          # R-based
+    "dd_per_return_pct",      # %-based
+    "risk_score",             # % return / 1% max DD
+    "percent_return_risk_0_5pc",
+    "percent_return_risk_1_0pc",
 ]
 
 
@@ -243,12 +330,14 @@ def iter_stop_param_combos():
     """
     Generate (stop_mode, atr_period, atr_init_mult, atr_trail_mult, chandelier_lookback) combos.
 
-    - "fixed"             => no ATR params (all None)
-    - "atr_static"        => atr_period x atr_init_mult
-    - "atr_trailing"      => atr_period x atr_init_mult x atr_trail_mult
-    - "chandelier"        => atr_period x atr_init_mult x atr_trail_mult x chan_lookback
-    - "atr_trailing_only" => SAME param combinations as "atr_trailing",
-                             but used to force trailing-stop-only behaviour.
+    - "fixed"                    => no ATR params (all None)
+    - "atr_static"               => atr_period x atr_init_mult
+    - "atr_trailing"             => atr_period x atr_init_mult x atr_trail_mult
+    - "chandelier"               => atr_period x atr_init_mult x atr_trail_mult x chan_lookback
+    - "atr_trailing_only"        => SAME param combinations as "atr_trailing",
+                                    but used to force trailing-stop-only behaviour.
+    - "chandelier_trailing_only" => SAME param combinations as "chandelier",
+                                    but used to force trailing-stop-only behaviour.
     """
     for stop_mode in STOP_MODES:
         if stop_mode == "fixed":
@@ -264,7 +353,7 @@ def iter_stop_param_combos():
             ):
                 yield stop_mode, atr_period, atr_init, atr_trail, None
 
-        elif stop_mode == "chandelier":
+        elif stop_mode in ("chandelier", "chandelier_trailing_only"):
             for atr_period, atr_init, atr_trail, chan_lb in product(
                 GRID_ATR_PERIOD, GRID_ATR_INIT_MULT, GRID_ATR_TRAIL_MULT, GRID_CHAN_LOOKBACK
             ):
@@ -547,14 +636,20 @@ def print_top_scenarios(
         "apply_spread",
         "spread_dollars",
         "percent_return",
+        "percent_return_risk_0_5pc",
+        "percent_return_risk_1_0pc",
         "avg_R",
         "win_rate",
         "profit_factor",
+        "max_drawdown_cash",
         "max_drawdown_R",
+        "max_drawdown_pct",
+        "dd_per_return",
+        "dd_per_return_pct",
+        "risk_score",
         "longest_win_streak",
         "longest_loss_streak",
         "n_trades",
-        "dd_per_return",
     ]
 
     cols_present = [c for c in cols_to_show if c in df.columns]
@@ -675,9 +770,17 @@ def main():
 
                         # Effective exit toggles + actual stop_mode fed to backtest
                         if stop_mode == "atr_trailing_only":
+                            # Pure ATR trailing: no TP, no time exit
                             effective_use_tp_exit = False
                             effective_use_time_exit = False
                             actual_stop_mode = "atr_trailing"
+
+                        elif stop_mode == "chandelier_trailing_only":
+                            # Pure Chandelier trailing: no TP, no time exit
+                            effective_use_tp_exit = False
+                            effective_use_time_exit = False
+                            actual_stop_mode = "chandelier"
+
                         else:
                             effective_use_tp_exit = use_tp_exit
                             effective_use_time_exit = use_time_exit
@@ -714,6 +817,12 @@ def main():
 
                         trades_bt, summary = backtest_time_exit(sig_mapped, candles, cfg)
 
+                        # Classical portfolio-style max drawdown % from equity curve
+                        max_drawdown_pct = np.nan
+                        if not trades_bt.empty and "equity" in trades_bt.columns:
+                            max_drawdown_pct = compute_max_drawdown_pct(trades_bt["equity"])
+                        summary["max_drawdown_pct"] = max_drawdown_pct
+
                         stop_tag = stop_mode
                         if atr_period is not None and atr_init is not None:
                             stop_tag += f"_ATR{atr_period}_I{atr_init}"
@@ -729,15 +838,48 @@ def main():
                             f"{spread_tag}_{exit_tag}"
                         )
 
+                        # ---- Risk-scaled returns for this scenario (0.5% & 1.0%) ----
+                        scaled_returns = {}
+                        if not trades_bt.empty and "pnl_R" in trades_bt.columns:
+                            scaled_returns = simulate_percent_returns_for_risk_levels(
+                                trades_bt["pnl_R"],
+                                RISK_FRACTIONS_FOR_SCALING,
+                            )
+
+                        # ---- dd_per_return & risk_score ----
                         max_dd_R = summary.get("max_drawdown_R")
+                        max_dd_pct = summary.get("max_drawdown_pct")
                         pct_ret = summary.get("percent_return")
-                        dd_per_return = None
-                        if (max_dd_R is not None) and (pct_ret is not None):
-                            try:
-                                if pd.notna(max_dd_R) and pd.notna(pct_ret) and pct_ret != 0:
-                                    dd_per_return = abs(max_dd_R) / pct_ret
-                            except Exception:
-                                dd_per_return = None
+
+                        dd_per_return = None            # R-based (legacy)
+                        dd_per_return_pct = None        # %-based
+                        risk_score = None               # % return per 1% max DD
+
+                        try:
+                            if (
+                                max_dd_R is not None
+                                and pct_ret is not None
+                                and pd.notna(max_dd_R)
+                                and pd.notna(pct_ret)
+                                and pct_ret != 0
+                            ):
+                                dd_per_return = abs(float(max_dd_R)) / float(pct_ret)
+                        except Exception:
+                            dd_per_return = None
+
+                        try:
+                            if (
+                                max_dd_pct is not None
+                                and pct_ret is not None
+                                and pd.notna(max_dd_pct)
+                                and pd.notna(pct_ret)
+                                and pct_ret != 0
+                            ):
+                                dd_per_return_pct = abs(float(max_dd_pct)) / float(pct_ret)
+                                risk_score = float(pct_ret) / abs(float(max_dd_pct))
+                        except Exception:
+                            dd_per_return_pct = None
+                            risk_score = None
 
                         if PLOT_EQUITY_PER_SCENARIO and not trades_bt.empty:
                             plot_equity_and_drawdown(trades_bt, scenario_name, equity_dir)
@@ -765,9 +907,14 @@ def main():
                             "atr_init_mult": atr_init,
                             "atr_trail_mult": atr_trail,
                             "chandelier_lookback": chan_lb,
-                            "dd_per_return": dd_per_return,
+                            "dd_per_return": dd_per_return,              # R-based
+                            "dd_per_return_pct": dd_per_return_pct,      # %-based
+                            "risk_score": risk_score,                    # % return / 1% DD
                         }
+                        # backtest summary fields
                         row.update(summary)
+                        # risk-scaled returns
+                        row.update(scaled_returns)
 
                         summary_rows.append(row)
                         global_rows_saved += 1
@@ -777,6 +924,23 @@ def main():
             continue
 
         summary_df = pd.DataFrame(summary_rows)
+
+        # Reorder so these key fields sit next to each other:
+        # max_drawdown_cash, max_drawdown_R, max_drawdown_pct, final_equity, percent_return
+        cols = list(summary_df.columns)
+        block = [
+            c
+            for c in [
+                "max_drawdown_cash",
+                "max_drawdown_R",
+                "max_drawdown_pct",
+                "final_equity",
+                "percent_return",
+            ]
+            if c in cols
+        ]
+        others = [c for c in cols if c not in block]
+        summary_df = summary_df[others + block]
 
         summary_filename = f"grid_scenarios_stops_{RUN_TAG}_{exit_tag}.csv"
         summary_path = summary_dir / summary_filename

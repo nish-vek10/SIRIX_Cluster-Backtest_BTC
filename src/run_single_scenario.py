@@ -23,6 +23,8 @@ from pathlib import Path
 import matplotlib.pyplot as plt
 import pandas as pd
 import numpy as np
+import hashlib
+
 from matplotlib.colors import TwoSlopeNorm
 
 from config import (
@@ -32,9 +34,79 @@ from config import (
     EQUITY_FIG_DIR,
 )
 from load_data import load_trades, load_candles
+    # NOTE: Backtest is risk-style agnostic; 2% dynamic risk vs static
+    # is handled inside backtest_time_exit via its config.
 from clustering import find_cluster_signals
 from mapping import map_signals_to_candles, prepare_candles_for_mapping
 from backtest import backtest_time_exit, BacktestConfig
+
+
+# =========================
+# HELPERS — MAX DRAWDOWN % + RISK-SCALED RETURNS
+# =========================
+
+def compute_max_drawdown_pct(equity: pd.Series) -> float:
+    """
+    Classical portfolio-style Maximum Drawdown (MDD %) from an equity curve.
+
+    MDD% = min_t (Equity_t - Peak_t) / Peak_t * 100
+
+    Returns a negative percentage (e.g. -25.3 for -25.3%).
+    This is independent of whether your risk model is dynamic (2%/trade)
+    or static, because it only looks at the equity curve.
+    """
+    if equity is None or equity.empty:
+        return np.nan
+
+    eq = equity.astype(float).reset_index(drop=True)
+    rolling_max = eq.cummax()
+    valid = rolling_max > 0
+    if not valid.any():
+        return np.nan
+
+    dd_pct = pd.Series(np.nan, index=eq.index, dtype=float)
+    dd_pct[valid] = (eq[valid] - rolling_max[valid]) / rolling_max[valid]
+
+    if dd_pct.notna().any():
+        return float(dd_pct.min() * 100.0)
+    return np.nan
+
+
+# Risk scaling levels: 0.5% and 1.0% per trade
+RISK_FRACTIONS_FOR_SCALING = [0.005, 0.01]  # 0.5%, 1.0%
+
+
+def simulate_percent_returns_for_risk_levels(
+    r_series: pd.Series,
+    risk_fracs,
+    starting_equity: float = 10000.0,
+) -> dict:
+    """
+    Given a per-trade R series (pnl_R) and a list of risk fractions
+    (e.g. 0.005 = 0.5% per trade), replay the equity curve for each
+    risk level and return percent returns for each.
+
+    This is independent of how the original backtest sized trades:
+    we only use the sequence of R's.
+    """
+    out = {}
+    if r_series is None or r_series.empty:
+        return out
+
+    r_vals = r_series.dropna().astype(float).values
+
+    for f in risk_fracs:
+        eq = starting_equity
+        for r in r_vals:
+            eq *= (1.0 + f * r)
+        pct = (eq / starting_equity - 1.0) * 100.0
+
+        # e.g. 0.5 -> "0_5", 1.0 -> "1_0"
+        label = f"{f * 100:.1f}".replace(".", "_")
+        key = f"percent_return_risk_{label}pc"
+        out[key] = pct
+
+    return out
 
 
 # =========================
@@ -60,11 +132,11 @@ direction_mode = "inverse"  # "directional" or "inverse"
 
 # TP in R-multiples of SL
 # Example: sl_distance=2.0, tp_R_multiple=2.0 -> TP distance=4.0
-tp_R_multiple = 1.0  # set to None to disable TP entirely (except special stop modes)
+tp_R_multiple = 2.0  # set to None to disable TP entirely (except special stop modes)
 
 # Exit toggles (BEFORE any special handling like atr_trailing_only)
 use_tp_exit = True     # matches the grid EXIT_CONFIGS semantics
-use_time_exit = False  # True to enable time-based exit at hold_minutes
+use_time_exit = True   # True to enable time-based exit at hold_minutes
 
 
 # =========================
@@ -77,7 +149,7 @@ use_time_exit = False  # True to enable time-based exit at hold_minutes
 #   "atr_static"
 #   "atr_trailing"
 #   "chandelier"
-#   "atr_trailing_only"  # ATR trailing but forces NO TP and NO time exit
+#   "atr_trailing_only"  # ATR trailing but forces no TP and no time exit
 #
 STOP_MODE = "chandelier"
 
@@ -100,14 +172,38 @@ SPREAD_DOLLARS = 0.0        # size of the spread in price units
 # USER CONFIG — OUTPUT TOGGLES
 # =========================
 
-SAVE_TRADES_CSV = False           # save detailed trades log
+SAVE_TRADES_CSV = False          # save detailed trades log
 PLOT_EQUITY = True               # plot equity + drawdown
 PLOT_HEATMAP = False             # plot time-of-day heatmaps
-PLOT_DISTRIBUTIONS = False       # per-trade distributions
+PLOT_DISTRIBUTIONS = True        # per-trade distributions
 
 # If True, save under the same "stops" namespace as run_grid_scenarios_stops.py
 USE_STOPS_NAMESPACE = True
-RUN_TAG = "btc_smoke1"           # align with your BTC grid RUN_TAG
+RUN_TAG = "btc_v1_single"           # align with your BTC grid RUN_TAG
+
+
+def make_safe_scenario_dir(base_dir: Path, scenario_name: str, max_len: int = 80) -> Path:
+    """
+    Create a reasonably short, filesystem-safe subfolder for this scenario.
+
+    - Replaces spaces with underscores.
+    - Truncates to max_len characters.
+    - Appends a short hash so different long names don't collide.
+    """
+    slug = scenario_name.replace(" ", "_")
+
+    # Attach a short hash for uniqueness
+    h = hashlib.md5(slug.encode("utf-8")).hexdigest()[:6]
+
+    if len(slug) > max_len:
+        # Leave room for "__" + hash
+        slug = slug[: max_len - 8] + "__" + h
+    else:
+        slug = f"{slug}__{h}"
+
+    scenario_dir = base_dir / slug
+    scenario_dir.mkdir(parents=True, exist_ok=True)
+    return scenario_dir
 
 
 # =========================
@@ -318,8 +414,8 @@ def plot_time_of_day_heatmap(
         print("[WARN] No trades for time-of-day heatmaps.")
         return
 
-    scenario_dir = out_dir / scenario_name
-    scenario_dir.mkdir(parents=True, exist_ok=True)
+    # Use a shortened, hash-tagged subfolder to avoid Windows path issues
+    scenario_dir = make_safe_scenario_dir(out_dir, scenario_name)
 
     _plot_hour_side_metric_heatmap(
         trades=trades,
@@ -404,13 +500,16 @@ def plot_distributions_for_single(
 ) -> None:
     """
     Build a small pack of distribution plots for this scenario.
+
+    We KEEP a subfolder per scenario_name (so you can easily refer back),
+    but we keep the *filenames* short to avoid Windows path length issues.
     """
     if trades.empty:
         print(f"[WARN] No trades for distributions: {scenario_name}")
         return
 
-    scenario_dir = out_dir / scenario_name
-    scenario_dir.mkdir(parents=True, exist_ok=True)
+    # Short, hashed subfolder for this scenario
+    scenario_dir = make_safe_scenario_dir(out_dir, scenario_name)
 
     DIST_METRICS = [
         ("pnl_R", "R multiple"),
@@ -443,7 +542,10 @@ def plot_distributions_for_single(
         ax.set_ylabel("Density")
         fig.tight_layout()
 
-        out_path = scenario_dir / f"distribution_{col}_{scenario_name}.png"
+        # 🔹 Short filename: metric only, scenario is in the folder name
+        filename = f"dist_{col}.png"
+        out_path = scenario_dir / filename
+
         fig.savefig(out_path, dpi=150)
         plt.close(fig)
 
@@ -653,11 +755,12 @@ def main():
 
     print(f"[INFO] Backtest produced {len(trades_bt)} trades.")
 
-    # Extra summary fields (risk + extremes)
+    # Extra summary fields (risk + extremes + classical MDD%)
     max_risk_per_trade = np.nan
     min_risk_per_trade = np.nan
     largest_profit_cash = np.nan
     largest_loss_cash = np.nan
+    max_drawdown_pct = np.nan  # classical portfolio-style MDD%
 
     if not trades_bt.empty:
         if "risk_per_trade" in trades_bt.columns:
@@ -668,12 +771,60 @@ def main():
             largest_profit_cash = float(trades_bt["pnl_cash"].max())
             largest_loss_cash = float(trades_bt["pnl_cash"].min())
 
+        if "equity" in trades_bt.columns:
+            max_drawdown_pct = compute_max_drawdown_pct(trades_bt["equity"])
+
     summary.update(
         {
             "max_risk_per_trade": max_risk_per_trade,
             "min_risk_per_trade": min_risk_per_trade,
             "largest_profit_cash": largest_profit_cash,
             "largest_loss_cash": largest_loss_cash,
+            "max_drawdown_pct": max_drawdown_pct,
+        }
+    )
+
+    # ---- Risk-scaled returns (0.5% and 1.0% per trade) ----
+    if not trades_bt.empty and "pnl_R" in trades_bt.columns:
+        scaled_returns = simulate_percent_returns_for_risk_levels(
+            trades_bt["pnl_R"],
+            RISK_FRACTIONS_FOR_SCALING,
+        )
+        summary.update(scaled_returns)
+
+    # ---- dd_per_return & risk_score ----
+    max_dd_R = summary.get("max_drawdown_R")
+    max_dd_pct = summary.get("max_drawdown_pct")
+    pct_ret = summary.get("percent_return")
+
+    dd_per_return = np.nan
+    dd_per_return_pct = np.nan
+    risk_score = np.nan
+
+    if (
+        max_dd_R is not None
+        and pct_ret is not None
+        and pd.notna(max_dd_R)
+        and pd.notna(pct_ret)
+        and pct_ret != 0
+    ):
+        dd_per_return = abs(float(max_dd_R)) / float(pct_ret)
+
+    if (
+        max_dd_pct is not None
+        and pct_ret is not None
+        and pd.notna(max_dd_pct)
+        and pd.notna(pct_ret)
+        and pct_ret != 0
+    ):
+        dd_per_return_pct = abs(float(max_dd_pct)) / float(pct_ret)
+        risk_score = float(pct_ret) / abs(float(max_dd_pct))
+
+    summary.update(
+        {
+            "dd_per_return": dd_per_return,          # R per 1% return
+            "dd_per_return_pct": dd_per_return_pct,  # % DD per 1% return
+            "risk_score": risk_score,                # % return per 1% max DD
         }
     )
 
@@ -712,10 +863,27 @@ def main():
     if summary_file.exists():
         existing = pd.read_csv(summary_file)
         combined_df = pd.concat([existing, summary_row_df], ignore_index=True)
-        combined_df.to_csv(summary_file, index=False)
     else:
-        summary_row_df.to_csv(summary_file, index=False)
+        combined_df = summary_row_df
 
+    # Reorder so these key fields sit next to each other:
+    # max_drawdown_cash, max_drawdown_R, max_drawdown_pct, final_equity, percent_return
+    cols = list(combined_df.columns)
+    block = [
+        c
+        for c in [
+            "max_drawdown_cash",
+            "max_drawdown_R",
+            "max_drawdown_pct",
+            "final_equity",
+            "percent_return",
+        ]
+        if c in cols
+    ]
+    others = [c for c in cols if c not in block]
+    combined_df = combined_df[others + block]
+
+    combined_df.to_csv(summary_file, index=False)
     print(f"[INFO] Updated summary file: {summary_file}")
 
     # 7) Plots

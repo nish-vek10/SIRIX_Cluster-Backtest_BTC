@@ -1,3 +1,4 @@
+#!/usr/bin/env python
 """
 run_single_scenario.py (aligned with STOP-grid, BTC-ready)
 ---------------------------------------------------------
@@ -10,7 +11,8 @@ Run ONE concrete backtest scenario end-to-end, aligned with the STOP-grid:
     * "atr_static"
     * "atr_trailing"
     * "chandelier"
-    * "atr_trailing_only"  # alias: atr_trailing with NO TP and NO time exit
+    * "atr_trailing_only"        # alias: atr_trailing with NO TP and NO time exit
+    * "chandelier_trailing_only" # alias: chandelier with NO TP and NO time exit
 
 - Idea:
     You can paste values from any row in grid_scenarios_stops_*.csv
@@ -34,8 +36,8 @@ from config import (
     EQUITY_FIG_DIR,
 )
 from load_data import load_trades, load_candles
-    # NOTE: Backtest is risk-style agnostic; 2% dynamic risk vs static
-    # is handled inside backtest_time_exit via its config.
+# NOTE: Backtest is risk-style agnostic; 2% dynamic risk vs static
+# is handled inside backtest_time_exit via its config.
 from clustering import find_cluster_signals
 from mapping import map_signals_to_candles, prepare_candles_for_mapping
 from backtest import backtest_time_exit, BacktestConfig
@@ -115,7 +117,7 @@ def simulate_percent_returns_for_risk_levels(
 # Paste values from a chosen grid row here.
 
 # Cluster params
-T_seconds = 60
+T_seconds = 120
 K_unique = 2
 
 # Exit / risk params
@@ -136,7 +138,7 @@ tp_R_multiple = 2.0  # set to None to disable TP entirely (except special stop m
 
 # Exit toggles (BEFORE any special handling like atr_trailing_only)
 use_tp_exit = True     # matches the grid EXIT_CONFIGS semantics
-use_time_exit = True   # True to enable time-based exit at hold_minutes
+use_time_exit = False   # True to enable time-based exit at hold_minutes
 
 
 # =========================
@@ -149,15 +151,16 @@ use_time_exit = True   # True to enable time-based exit at hold_minutes
 #   "atr_static"
 #   "atr_trailing"
 #   "chandelier"
-#   "atr_trailing_only"  # ATR trailing but forces no TP and no time exit
+#   "atr_trailing_only"        # alias: atr_trailing with NO TP and NO time exit
+#   "chandelier_trailing_only" # alias: chandelier with NO TP and NO time exit
 #
 STOP_MODE = "chandelier"
 
 # ATR/chandelier parameters (only used if relevant for STOP_MODE)
-ATR_PERIOD = 7             # same range as GRID_ATR_PERIOD in grid script
+ATR_PERIOD = 5             # same range as GRID_ATR_PERIOD in grid script
 ATR_INIT_MULT = 3.0        # X * ATR initial
 ATR_TRAIL_MULT = 2.0       # X * ATR trail (for trailing / chandelier)
-CHANDELIER_LOOKBACK = 20   # lookback window for chandelier highs/lows
+CHANDELIER_LOOKBACK = 10   # lookback window for chandelier highs/lows
 
 
 # =========================
@@ -172,14 +175,14 @@ SPREAD_DOLLARS = 0.0        # size of the spread in price units
 # USER CONFIG — OUTPUT TOGGLES
 # =========================
 
-SAVE_TRADES_CSV = False          # save detailed trades log
-PLOT_EQUITY = True               # plot equity + drawdown
+SAVE_TRADES_CSV = True          # save detailed trades log
+PLOT_EQUITY = True              # plot equity + drawdown
 PLOT_HEATMAP = False             # plot time-of-day heatmaps
-PLOT_DISTRIBUTIONS = True        # per-trade distributions
+PLOT_DISTRIBUTIONS = False       # per-trade distributions
 
 # If True, save under the same "stops" namespace as run_grid_scenarios_stops.py
 USE_STOPS_NAMESPACE = True
-RUN_TAG = "btc_v1_single"           # align with your BTC grid RUN_TAG
+RUN_TAG = "btc_v2_single_chandelier2"           # align with your BTC grid RUN_TAG
 
 
 def make_safe_scenario_dir(base_dir: Path, scenario_name: str, max_len: int = 80) -> Path:
@@ -622,7 +625,7 @@ def ensure_atr_and_chandelier_columns(
 def main():
     ensure_directories()
 
-    # ---- Handle special alias stop modes (e.g. atr_trailing_only) ----
+    # ---- Handle special alias stop modes (e.g. atr_trailing_only, chandelier_trailing_only) ----
     engine_stop_mode = STOP_MODE
     eff_tp_R_multiple = tp_R_multiple
     eff_use_tp_exit = use_tp_exit
@@ -631,6 +634,14 @@ def main():
     if STOP_MODE == "atr_trailing_only":
         # Internally it's pure ATR trailing:
         engine_stop_mode = "atr_trailing"
+        # And we force NO TP and NO TIME EXIT, regardless of user toggles
+        eff_tp_R_multiple = None
+        eff_use_tp_exit = False
+        eff_use_time_exit = False
+
+    elif STOP_MODE == "chandelier_trailing_only":
+        # Internally it's pure Chandelier trailing:
+        engine_stop_mode = "chandelier"
         # And we force NO TP and NO TIME EXIT, regardless of user toggles
         eff_tp_R_multiple = None
         eff_use_tp_exit = False
@@ -647,7 +658,8 @@ def main():
         stop_tag += f"_ATR{int(ATR_PERIOD)}_I{float(ATR_INIT_MULT)}"
     if ATR_TRAIL_MULT is not None:
         stop_tag += f"_T{float(ATR_TRAIL_MULT)}"
-    if CHANDELIER_LOOKBACK is not None and STOP_MODE == "chandelier":
+    # include CHxx for both chandelier & chandelier_trailing_only
+    if CHANDELIER_LOOKBACK is not None and STOP_MODE in ("chandelier", "chandelier_trailing_only"):
         stop_tag += f"_CH{int(CHANDELIER_LOOKBACK)}"
 
     # Scenario name identical pattern to run_grid_scenarios_stops (plus alias)

@@ -1,22 +1,30 @@
+#!/usr/bin/env python
+
 """
 build_global_leaderboard.py
 ---------------------------
 
-Aggregate ALL grid_scenarios*_summary.csv files across:
+BTC version: ClusterOrderflow-Backtest-BTC
 
-- stop modes: no-stops legacy, stops, stops_chandelier, stops_atr, ...
+Aggregate ALL grid_scenarios*.csv files across:
+
+- stop modes: no-stops legacy, stops, etc.
 - direction modes: directional / inverse
-- spread tags: spread_on / spread_off / legacy without explicit spread level
+- spread tags: spread_on / spread_off / legacy
 - exit configs: tp0_time0, tp0_time1, tp1_time0, tp1_time1, ...
 
 and build a single combined leaderboard:
 
-- Saves: SUMMARY_REPORTS_DIR / "global_grid_leaderboard.csv"
+- Saves: SUMMARY_REPORTS_DIR / "global_grid_leaderboard_ALL*.csv"
 - Prints top-N scenarios, default ranking:
     * primary: highest percent_return
     * secondary: lowest max_drawdown_R (if available)
 
-Run this AFTER you've run one or more grid backtests.
+Extra derived metrics (when data available):
+- max_drawdown_pct        (from per-scenario script)
+- dd_per_return           = abs(max_drawdown_R)   / percent_return
+- dd_per_return_pct       = abs(max_drawdown_pct) / percent_return
+- risk_score              = percent_return / abs(max_drawdown_pct)
 """
 
 from pathlib import Path
@@ -28,6 +36,10 @@ from config import (
     SUMMARY_REPORTS_DIR,
 )
 
+
+# =========================================================
+# RANKED PRINT
+# =========================================================
 
 def print_top_global(
     df: pd.DataFrame,
@@ -55,9 +67,7 @@ def print_top_global(
         print(f"[WARN] No non-NaN values for metric '{sort_by}' in global leaderboard.")
         return
 
-    # Build sort keys:
-    # - main: sort_by (desc)
-    # - secondary: max_drawdown_R (asc) when available
+    # Sort keys:
     sort_cols = [sort_by]
     ascending = [False]  # main metric: higher is better
 
@@ -69,15 +79,15 @@ def print_top_global(
 
     cols_to_show = [
         "scenario_name",
-        "stop_tag_folder",       # stops vs no-stops / chandelier / atr, etc.
-        "run_tag_folder",        # run tag (v1, v2, 2025-12-02, etc.)
-        "direction_mode",        # from grid summary (or derived)
-        "direction_mode_folder", # from path
-        "spread_tag_folder",     # from path
-        "exit_tag_folder",       # from path
-        "summary_file_name",     # grid_scenarios_summary vs grid_scenarios_stops_summary
-        "apply_spread",          # from grid summary (bool, new runs)
-        "spread_dollars",        # from grid summary (new runs)
+        "stop_tag_folder",
+        "run_tag_folder",
+        "direction_mode",
+        "direction_mode_folder",
+        "spread_tag_folder",
+        "exit_tag_folder",
+        "summary_file_name",
+        "apply_spread",
+        "spread_dollars",
         "T_seconds",
         "K_unique",
         "hold_minutes",
@@ -87,12 +97,19 @@ def print_top_global(
         "use_tp_exit",
         "use_time_exit",
 
-        # Performance metrics (if present):
+        # Core performance block
         "percent_return",
+        "percent_return_risk_0_5pc",
+        "percent_return_risk_1_0pc",
         "avg_R",
         "win_rate",
         "profit_factor",
+        "max_drawdown_cash",
         "max_drawdown_R",
+        "max_drawdown_pct",
+        "dd_per_return",
+        "dd_per_return_pct",
+        "risk_score",
         "longest_win_streak",
         "longest_loss_streak",
         "n_trades",
@@ -102,11 +119,15 @@ def print_top_global(
 
     print(
         "\n=== GLOBAL TOP SCENARIOS "
-        "(sorted by '{}', desc; then max_drawdown_R asc) ===".format(sort_by)
+        "(sorted by '{}', desc; then max_drawdown_R asc when available) ===".format(sort_by)
     )
     print(ranked[cols_present].to_string(index=False))
     print("=== END GLOBAL TOP SCENARIOS ===\n")
 
+
+# =========================================================
+# PATH METADATA
+# =========================================================
 
 def parse_path_metadata(base: Path, csv_path: Path) -> dict:
     """
@@ -114,7 +135,7 @@ def parse_path_metadata(base: Path, csv_path: Path) -> dict:
     spread_tag_folder, exit_tag_folder from the relative path
     under SUMMARY_REPORTS_DIR.
 
-    Handles examples like:
+    Supports layouts like:
 
     Legacy / no-stops:
       summaries/directional/tp1_time0/grid_scenarios_summary.csv
@@ -122,18 +143,16 @@ def parse_path_metadata(base: Path, csv_path: Path) -> dict:
 
     Stops (old style, no RUN_TAG):
       summaries/stops/inverse/spread_on/tp0_time1/grid_scenarios_stops_summary.csv
-      summaries/stops_chandelier/inverse/spread_on/tp1_time1/grid_scenarios_stops_summary.csv
 
-    Stops (new style, with RUN_TAG):
-      summaries/stops/v2/inverse/spread_on/tp0_time1/grid_scenarios_stops_summary.csv
-      summaries/stops_chandelier/2025-12-02/inverse/spread_on/tp1_time0/grid_scenarios_stops_summary.csv
+    Stops (new style with RUN_TAG, BTC):
+      summaries/stops/btc_v10/inverse/spread_off/tp1_time0/grid_scenarios_stops_btc_v10_tp1_time0.csv
     """
     rel = csv_path.relative_to(base)
     parts = rel.parts  # tuple of path components
 
     meta = {
-        "stop_tag_folder": "no_stops_legacy",   # top-level folder before direction
-        "run_tag_folder": "no_run_tag_legacy",  # optional extra folder between stop_tag and direction
+        "stop_tag_folder": "no_stops_legacy",
+        "run_tag_folder": "no_run_tag_legacy",
         "direction_mode_folder": "unknown",
         "spread_tag_folder": "spread_unknown",
         "exit_tag_folder": "exit_unknown",
@@ -144,35 +163,27 @@ def parse_path_metadata(base: Path, csv_path: Path) -> dict:
         print(f"[WARN] Skipping unexpected summary path (too short): {csv_path}")
         return meta
 
-    # -------------------------------------------------
-    # 1) Locate direction folder ("directional"/"inverse")
-    # -------------------------------------------------
+    # 1) Find direction folder
     direction_idx = None
-    for i, p in enumerate(parts[:-1]):  # exclude the CSV file itself
+    for i, p in enumerate(parts[:-1]):  # exclude .csv file
         if p in ("directional", "inverse"):
             direction_idx = i
             break
 
     if direction_idx is None:
-        # We didn't find a clean direction folder; fallback
         print(f"[WARN] Could not find direction folder in path: {csv_path}")
         return meta
 
     direction_mode_folder = parts[direction_idx]
 
-    # -------------------------------------------------
-    # 2) Determine stop_tag_folder and optional run_tag_folder
-    # -------------------------------------------------
+    # 2) stop_tag_folder + optional run_tag_folder
     if direction_idx == 0:
-        # Path starts with "directional"/"inverse" → pure legacy no-stops layout
         stop_tag_folder = "no_stops_legacy"
         run_tag_folder = "no_run_tag_legacy"
     elif direction_idx == 1:
-        # [stop_tag]/[direction]/...
         stop_tag_folder = parts[0]
         run_tag_folder = "no_run_tag_legacy"
     else:
-        # [stop_tag]/[run_tag]/[direction]/...
         stop_tag_folder = parts[0]
         run_tag_folder = parts[1]
 
@@ -180,38 +191,130 @@ def parse_path_metadata(base: Path, csv_path: Path) -> dict:
     meta["run_tag_folder"] = run_tag_folder
     meta["direction_mode_folder"] = direction_mode_folder
 
-    # -------------------------------------------------
-    # 3) Everything between direction and filename:
-    #    either [exit_tag] or [spread_tag]/[exit_tag]/...
-    # -------------------------------------------------
-    remaining = parts[direction_idx + 1 : -1]  # exclude direction + CSV filename
+    # 3) Remaining bits → spread_tag + exit_tag
+    remaining = parts[direction_idx + 1 : -1]
 
     if len(remaining) == 1:
-        # direction/exit_tag/file  (old legacy)
         meta["exit_tag_folder"] = remaining[0]
         meta["spread_tag_folder"] = "spread_off_legacy"
     elif len(remaining) >= 2:
-        # direction/spread_tag/exit_tag/file (newer style)
         meta["spread_tag_folder"] = remaining[0]
         meta["exit_tag_folder"] = remaining[1]
-    # else: keep defaults
 
     return meta
 
+
+# =========================================================
+# EXTRA METRICS
+# =========================================================
+
+def _ensure_and_compute_additional_metrics(global_df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Ensure extra metric columns exist and compute where possible:
+
+    - dd_per_return      = abs(max_drawdown_R)   / percent_return
+    - dd_per_return_pct  = abs(max_drawdown_pct) / percent_return
+    - risk_score         = percent_return        / abs(max_drawdown_pct)
+    """
+    if "percent_return" not in global_df.columns:
+        return global_df
+
+    # Cast relevant columns to numeric where present
+    for col in [
+        "percent_return",
+        "max_drawdown_R",
+        "max_drawdown_pct",
+        "dd_per_return",
+        "dd_per_return_pct",
+        "risk_score",
+    ]:
+        if col in global_df.columns:
+            global_df[col] = pd.to_numeric(global_df[col], errors="coerce")
+
+    # Ensure target columns exist
+    for col in ["dd_per_return", "dd_per_return_pct", "risk_score"]:
+        if col not in global_df.columns:
+            global_df[col] = pd.NA
+
+    # R-based dd_per_return
+    if "max_drawdown_R" in global_df.columns:
+        mask_ddR = (
+            global_df["dd_per_return"].isna()
+            & global_df["max_drawdown_R"].notna()
+            & global_df["percent_return"].notna()
+            & (global_df["percent_return"] != 0)
+        )
+        global_df.loc[mask_ddR, "dd_per_return"] = (
+            global_df.loc[mask_ddR, "max_drawdown_R"].abs()
+            / global_df.loc[mask_ddR, "percent_return"].astype(float)
+        )
+
+    # Percent-based metrics using max_drawdown_pct
+    if "max_drawdown_pct" in global_df.columns:
+        mask_pct = (
+            global_df["max_drawdown_pct"].notna()
+            & global_df["percent_return"].notna()
+            & (global_df["percent_return"] != 0)
+        )
+
+        # dd_per_return_pct
+        mask_ddpct = mask_pct & global_df["dd_per_return_pct"].isna()
+        global_df.loc[mask_ddpct, "dd_per_return_pct"] = (
+            global_df.loc[mask_ddpct, "max_drawdown_pct"].abs()
+            / global_df.loc[mask_ddpct, "percent_return"].astype(float)
+        )
+
+        # risk_score = %return / 1% max DD
+        mask_risk = mask_pct & global_df["risk_score"].isna()
+        global_df.loc[mask_risk, "risk_score"] = (
+            global_df.loc[mask_risk, "percent_return"].astype(float)
+            / global_df.loc[mask_risk, "max_drawdown_pct"].abs()
+        )
+
+    return global_df
+
+
+def _reorder_columns(global_df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Re-order columns so the key DD/equity fields sit together:
+
+        max_drawdown_cash, max_drawdown_R, max_drawdown_pct, final_equity, percent_return
+
+    Everything else keeps its original relative order.
+    """
+    desired_block = [
+        "max_drawdown_cash",
+        "max_drawdown_R",
+        "max_drawdown_pct",
+        "final_equity",
+        "percent_return",
+    ]
+
+    cols = list(global_df.columns)
+    block_present = [c for c in desired_block if c in cols]
+    others = [c for c in cols if c not in block_present]
+
+    # Put "others" first, then the block at the end (but contiguous)
+    new_order = others + block_present
+    global_df = global_df[new_order]
+    return global_df
+
+
+# =========================================================
+# MAIN
+# =========================================================
 
 def main():
     ensure_directories()
 
     base = Path(SUMMARY_REPORTS_DIR)
 
-    print(f"[INFO] Scanning for grid_scenarios*_summary.csv under: {base}")
+    print(f"[INFO] Scanning for grid_scenarios*.csv under: {base}")
 
     all_dfs = []
 
-    # Recursively find all variants:
-    # - grid_scenarios_summary.csv
-    # - grid_scenarios_stops_summary.csv
-    for csv_path in base.rglob("grid_scenarios*_summary.csv"):
+    # Look for ALL scenario summaries (basic + stops etc.)
+    for csv_path in base.rglob("grid_scenarios_stops_*.csv"):
         meta = parse_path_metadata(base, csv_path)
 
         print(
@@ -229,7 +332,6 @@ def main():
             print(f"[WARN] Failed to read {csv_path}: {e}")
             continue
 
-        # Annotate with folder-based metadata
         for key, value in meta.items():
             df[key] = value
 
@@ -237,25 +339,28 @@ def main():
 
     if not all_dfs:
         print(
-            "[WARN] No grid_scenarios*_summary.csv files found. "
-            "Have you run run_grid_scenarios.py (with/without stops) yet?"
+            "[WARN] No grid_scenarios*.csv files found. "
+            "Have you run the grid backtests yet?"
         )
         return
 
     global_df = pd.concat(all_dfs, ignore_index=True)
 
-    # Ensure direction_mode column exists (grid script should include it),
-    # but if not, fall back to folder-based info
+    # direction_mode fallback (if not present in CSV)
     if "direction_mode" not in global_df.columns:
-        global_df["direction_mode"] = global_df["direction_mode_folder"]
+        global_df["direction_mode"] = global_df.get("direction_mode_folder", "unknown")
+
+    # Compute extra metrics
+    global_df = _ensure_and_compute_additional_metrics(global_df)
+
+    # Reorder columns: group DD/equity
+    global_df = _reorder_columns(global_df)
 
     # ---- Save combined leaderboard ----
     base_name = "global_grid_leaderboard_ALL"
     ext = ".csv"
-
     out_path = base / f"{base_name}{ext}"
 
-    # If file already exists, add _001, _002, _003 ...
     if out_path.exists():
         counter = 1
         while True:

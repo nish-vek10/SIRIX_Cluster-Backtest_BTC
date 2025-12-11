@@ -58,7 +58,7 @@ RISK_MODE = "percent_equity"            # dynamic 2% risk based on current equit
 ABS_RISK_PER_TRADE = 200.0      # $ risk per trade (legacy behaviour)
 
 # Dynamic risk (used when RISK_MODE == "percent_equity")
-RISK_PERCENT_PER_TRADE = 0.02   # 2% of current equity per trade
+RISK_PERCENT_PER_TRADE = 0.01   # 2% of current equity per trade
 
 
 # ====== PARAMETER GRIDS (DEFAULTS) ======

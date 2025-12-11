@@ -65,29 +65,29 @@ from backtest import backtest_time_exit, BacktestConfig
 # =========================
 
 # Cluster window (seconds)
-MIN_T_SECONDS = 40
+MIN_T_SECONDS = 50
 MAX_T_SECONDS = 140
-STEP_T_SECONDS = 20          # 40, 60, 80, 100, 120, 140
+STEP_T_SECONDS = 10
 
 # Unique traders in cluster
 MIN_K_UNIQUE = 2
-MAX_K_UNIQUE = 3
+MAX_K_UNIQUE = 2
 STEP_K_UNIQUE = 1
 
 # Time-based hold (minutes)
-MIN_HOLD_MINUTES = 10
-MAX_HOLD_MINUTES = 40
-STEP_HOLD_MINUTES = 10      # 10, 20, 30, 40
+MIN_HOLD_MINUTES = 30
+MAX_HOLD_MINUTES = 30
+STEP_HOLD_MINUTES = 1
 
 # SL distance in BTCUSD dollars (integer steps)
 # BTC is much more volatile than XAU; start with 50–200.
-MIN_SL_DISTANCE = 50.0      # 50
-MAX_SL_DISTANCE = 200.0     # 200
-STEP_SL_DISTANCE = 50.0
+MIN_SL_DISTANCE = 50.0
+MAX_SL_DISTANCE = 150.0
+STEP_SL_DISTANCE = 25.0
 
 # TP in R multiples (integer steps)
 # 1R, 2R, 3R when TP is enabled.
-MIN_TP_R_MULTIPLE = 1
+MIN_TP_R_MULTIPLE = 2
 MAX_TP_R_MULTIPLE = 3
 STEP_TP_R_MULTIPLE = 1
 
@@ -125,33 +125,33 @@ ENTRY_MODES = ["prop"]  # can add "oanda_open", "oanda_close" later if needed
 # - "atr_trailing_only"        # ATR trailing but *forces* no TP and no time exit
 # - "chandelier_trailing_only" # Chandelier trailing but *forces* no TP and no time exit
 STOP_MODES = [
-    "atr_static",
-    "atr_trailing",
-    "chandelier",
+    # "atr_static",
+    # "atr_trailing",
+    # "chandelier",
     # "atr_trailing_only",
-    # "chandelier_trailing_only",
+    "chandelier_trailing_only",
 ]
 
 # ATR-related ranges (BTC-optimised v1)
 # Periods: shorter (7) and classic (14) on M1 BTC.
 MIN_ATR_PERIOD = 5
-MAX_ATR_PERIOD = 16
-ATR_PERIOD_STEP = 2          # 7, 14
+MAX_ATR_PERIOD = 5
+ATR_PERIOD_STEP = 1
 
 # init_mult: how far the initial ATR stop is from entry
-MIN_ATR_INIT_MULT = 2
-MAX_ATR_INIT_MULT = 4
-ATR_INIT_MULT_STEP = 1       # 2, 3, 4
+MIN_ATR_INIT_MULT = 3
+MAX_ATR_INIT_MULT = 3
+ATR_INIT_MULT_STEP = 1
 
 # trail_mult: how tight the trailing is
 MIN_ATR_TRAIL_MULT = 2
-MAX_ATR_TRAIL_MULT = 4
-ATR_TRAIL_MULT_STEP = 1      # 2, 3, 4
+MAX_ATR_TRAIL_MULT = 2
+ATR_TRAIL_MULT_STEP = 1
 
-# Chandelier lookback (bars on M1): 10–70 minutes
+# Chandelier lookback (bars on M1):
 MIN_CHAN_LOOKBACK = 10
-MAX_CHAN_LOOKBACK = 80
-CHAN_LOOKBACK_STEP = 10      # 10, 20, 30, 40, 50, 60, 70
+MAX_CHAN_LOOKBACK = 30
+CHAN_LOOKBACK_STEP = 5
 
 GRID_ATR_PERIOD = list(range(MIN_ATR_PERIOD, MAX_ATR_PERIOD + 1, ATR_PERIOD_STEP))
 GRID_ATR_INIT_MULT = [float(x) for x in range(MIN_ATR_INIT_MULT, MAX_ATR_INIT_MULT + 1, ATR_INIT_MULT_STEP)]
@@ -163,7 +163,7 @@ GRID_CHAN_LOOKBACK = list(range(MIN_CHAN_LOOKBACK, MAX_CHAN_LOOKBACK + 1, CHAN_L
 # USER CONFIG — GLOBAL TOGGLES
 # =========================
 
-RUN_TAG = "btc_v10"
+RUN_TAG = "btc_v11-chandelier_trailing"
 
 # Direction: strategy is inverse (fade the crowd) by design
 DIRECTION_MODE = "inverse"
